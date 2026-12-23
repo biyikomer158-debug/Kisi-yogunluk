@@ -1,4 +1,4 @@
-"""Halk ve Yoneticiler Icin Alan Yogunluk Paneli: Supabase verisini gosterir.
+"""Halk ve Yoneticiler Icin Alan Yogunluk Paneli: yogunluk.db verisini gosterir.
 
 Gorunum: acik temali (gokyuzu mavisi-beyaz), yuksek kontrastli,
 hava durumu uygulamasi sadeliginde (7'den 70'e).
@@ -7,16 +7,18 @@ Calistirma:
     streamlit run app.py
 
 Bagimliliklar (requirements.txt):
-    streamlit, plotly, pandas, supabase
+    streamlit, plotly, pandas
 """
 
+import sqlite3
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from db import load_data
+DB_PATH = str(Path(__file__).resolve().with_name("yogunluk.db"))
 
 # Esikler (kisi/m2)
 DUSUK_ESIK = 0.5     # Dusuk -> Rahat
@@ -36,6 +38,21 @@ GUNLER = {
 }
 
 TARIH_FORMAT = "{gun}, %d {ay} %Y • %H:%M"
+
+
+# --- Veritabani katmani ----------------------------------------------------
+def load_data(limit=500):
+    """DB'den veri okur; hata olursa bos DataFrame doner."""
+    try:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        df = pd.read_sql_query(
+            "SELECT * FROM yogunluk ORDER BY id DESC LIMIT ?", conn, params=(limit,)
+        )
+        conn.close()
+        return df
+    except Exception as exc:
+        st.error(f"Veritabani okuma hatasi: {exc}")
+        return pd.DataFrame()
 
 
 # --- Ortak hesaplama fonksiyonlari -----------------------------------------
