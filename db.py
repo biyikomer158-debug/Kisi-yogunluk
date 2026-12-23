@@ -18,6 +18,7 @@ def _get_client() -> Client | None:
 
 
 def load_data(limit: int = 500) -> pd.DataFrame:
+    st.write("Aktif URL:", st.secrets.get("SUPABASE_URL"))
     """Supabase'deki yogunluk tablosundan son kayitlari okur."""
     client = _get_client()
     if client is None:
