@@ -1,7 +1,7 @@
-"""Halk ve Yoneticiler Icin Alan Yogunluk Paneli: yogunluk.db verisini gosterir.
+"""Yonetici Paneli: yogunluk.db verisini gosterir.
 
-Gorunum: acik temali (gokyuzu mavisi-beyaz), yuksek kontrastli,
-hava durumu uygulamasi sadeliginde (7'den 70'e).
+Gorunum: acik temali (gokusek mavisi-beyaz), yuksek kontrastli,
+hava durumu uygulamasi sadliginda.
 
 Calistirma:
     streamlit run app.py
@@ -14,30 +14,27 @@ import sqlite3
 from datetime import datetime
 from pathlib import Path
 
+import db
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
 DB_PATH = str(Path(__file__).resolve().with_name("yogunluk.db"))
 
-# Esikler (kisi/m2)
-DUSUK_ESIK = 0.5     # Dusuk -> Rahat
-YUKSEK_ESIK = 1.0    # Ustu -> Kalabalik
-MIN_OLCUM = 3        # Tahmin icin en az olcum sayisi
-TAHMIN_SONUM = 0.8   # Tahmin yumusatma katsayisi
+# Eşikler (kişi/m²)
+DUSUK_ESIK = 0.5    # Düşük -> Rahat
+YUKSEK_ESIK = 1.0   # Üstü -> Kalabalık
+MIN_OZETMIK = 3     # Tahmin için en az ölçüm sayısı
+TAHMIN_ZARFI = 0.8  # Tahmin yumuşatma (sönümleme) katsayısı
 
+# Türkçe ay isimleri
 AYLAR = {
-    1: "Ocak", 2: "Subat", 3: "Mart", 4: "Nisan",
-    5: "Mayis", 6: "Haziran", 7: "Temmuz", 8: "Agustos",
-    9: "Eylul", 10: "Ekim", 11: "Kasim", 12: "Aralik",
+    1: "Ocak", 2: "Şubat", 3: "Mart", 4: "Nisan",
+    5: "Mayıs", 6: "Haziran", 7: "Temmuz", 8: "Ağustos",
+    9: "Eylül", 10: "Ekim", 11: "Kasım", 12: "Aralık",
 }
 
-GUNLER = {
-    0: "Pazartesi", 1: "Sali", 2: "Carsamba", 3: "Persembe",
-    4: "Cuma", 5: "Cumartesi", 6: "Pazar",
-}
-
-TARIH_FORMAT = "{gun}, %d {ay} %Y • %H:%M"
+TARIH_FORMAT = "%d {ay} %Y %H:%M"
 
 
 # --- Veritabani katmani ----------------------------------------------------
@@ -57,99 +54,149 @@ def load_data(limit=500):
 
 # --- Ortak hesaplama fonksiyonlari -----------------------------------------
 def durum_etiketi(yogunluk_m2):
-    """Yogunluk (kisi/m2) -> (Etiket, Rozet Sinifi, Ikonsuz/Ikonlu Kisa Aciklama)."""
+    """Yoğunluk (kişi/m²) -> (Rahat / Hareketli / Kalabalık, renk)."""
     if yogunluk_m2 < DUSUK_ESIK:
-        return "RAHAT", "rozet-rahat", "🟢", "Ortam sakin, bos yer bulmak kolay."
+        return "Rahat", "#2e7d32"
     if yogunluk_m2 <= YUKSEK_ESIK:
-        return "HAREKETLİ", "rozet-hareketli", "🟡", "Ortam hareketleniyor, uygun yer azalabilir."
-    return "KALABALIK", "rozet-kalabalik", "🔴", "Icerisi yogun, birazdan gelmek daha rahat olabilir."
+        return "Hareketli", "#e65100"
+    return "Kalabalık", "#c62828"
 
 
 def doluluk_ve_etiket(kisi, m2, kapasite):
-    """(kisi, m2, kapasite) -> (doluluk %, etiket, rozet_sinifi, ikon, aciklama, yogunluk_m2)."""
+    """(kişi, m², kapasite) -> (doluluk %, etiket, renk, yoğunluk kişi/m²).
+
+    Sıfıra bölme ve eksik m² durumunu ele alır. Kapasite verilmişse
+    doluluk = kişi/kapasite; aksi halde kişi/m² bazlı hesaplanır.
+    """
     try:
-        kisi = max(0.0, float(kisi))
+        kisi = float(kisi)
     except Exception:
+        kisi = 0.0
+    if kisi < 0:
         kisi = 0.0
 
     try:
         m2 = float(m2)
-        if m2 <= 0:
-            m2 = 0.0
     except Exception:
+        m2 = 0.0
+    if m2 <= 0:
         m2 = 0.0
 
     try:
-        kap = int(kapasite) if kapasite and int(kapasite) > 0 else None
+        kapasite = float(kapasite) if kapasite else 0.0
     except Exception:
-        kap = None
+        kapasite = 0.0
+    if kapasite <= 0:
+        kapasite = None
 
-    yogunluk = (kisi / m2) if m2 > 0 else 0.0
-    if kap:
-        doluluk = (kisi / kap) * 100.0
-    elif m2 > 0:
-        doluluk = (kisi / m2) * 100.0
+    yogunluk = kisi / m2 if m2 > 0 else 0.0
+    if kapasite:
+        doluluk = kisi / kapasite * 100.0
     else:
-        doluluk = 0.0
+        doluluk = (kisi / m2 * 100.0) if m2 > 0 else 0.0
 
-    etiket, rozet_sinif, ikon, aciklama = durum_etiketi(yogunluk)
-    return doluluk, etiket, rozet_sinif, ikon, aciklama, yogunluk
+    etiket, renk = durum_etiketi(yogunluk)
+    return doluluk, etiket, renk, yogunluk
 
 
-def sinirli_tahmin(kisi, kapasite, ust_faktor=2.0, sabit_sayac=10.0):
-    """Tahmini 0 ve ust sinir arasina kilitler."""
-    try:
-        kisi = max(0.0, float(kisi))
-    except Exception:
+def sinirli_tahmin(kisi, kapasite, mevcut_kisi=None, ust_faktor=1.5, sabit_sayac=5.0):
+    """Tahmini 0..ust sinir arasina kilitler.
+
+    - Aşırı sıçramaları engeller: alt sinir mevcut_kisi * 0.25 (en az 1),
+      üst sinir kapasite veya mevcut_kisi * ust_faktor + sabit_sayac.
+    - Kapasite yoksa (0/None) makul bir üst sinir uygulanir.
+    """
+    kisi = float(kisi) if kisi is not None else 0.0
+    if kisi < 0:
         kisi = 0.0
 
-    if kapasite and int(kapasite) > 0:
-        ust = float(int(kapasite))
+    alt = 1.0
+    if mevcut_kisi is not None:
+        try:
+            mevcut = float(mevcut_kisi)
+        except Exception:
+            mevcut = 0.0
+        if mevcut > 0:
+            alt = max(1.0, mevcut * 0.25)
+
+    if kapasite and float(kapasite) > 0:
+        ust = float(kapasite)
     else:
-        ust = max(kisi * ust_faktor, kisi + sabit_sayac)
+        ust = max(kisi * ust_faktor + sabit_sayac, 40.0)
 
-    return min(max(kisi, 0.0), ust)
+    return min(max(kisi, alt), ust)
 
 
-def tahmin_hesapla(df, kapasite, pencere=6, sonumleme=TAHMIN_SONUM):
-    """Son penceredeki egime gore kisa vadeli tahmin uretir."""
-    if df is None or len(df) < MIN_OLCUM:
+def tahmin_hesapla(df, kapasite, mevcut_kisi=None, pencere=6, sonumleme=TAHMIN_ZARFI):
+    """Tahmin döndürür.
+
+    Yöntem: son pencereye dogrusal regresyon (en kucuk kareler) ile
+    dakika basina kisi degisimi (egim) hesaplanir. Eğim makr bir araliga
+    (+/-0.4 kisi/dk) kirpilir, uzak vadeye dogru kademeli sönüm uygulanir.
+    Sonuç 0..ust sinir ile sınırlanır.
+    Döner: (tahmin15_kisi | None, durum_metni, egim_dk, son_kisi)
+    """
+    if df is None or len(df) < MIN_OZETMIK:
         return None, "yetersiz veri", None, 0.0
 
     try:
         son = df.sort_values("id").tail(pencere).copy()
         son["Zaman"] = pd.to_datetime(son["Zaman"], errors="coerce")
         son = son.dropna(subset=["Zaman"])
-        if len(son) < MIN_OLCUM:
+        if len(son) < MIN_OZETMIK:
             return None, "yetersiz veri", None, 0.0
 
-        ilk = son.iloc[0]
-        sonit = son.iloc[-1]
-        fark_sn = (sonit["Zaman"] - ilk["Zaman"]).total_seconds()
-        if fark_sn <= 0:
-            return None, "yetersiz veri", None, 0.0
+        times = son["Zaman"].astype("int64") / 1_000_000_000.0  # saniye
+        ys = son["Anlik_Kisi"].astype(float)
+        n = len(times)
+        t_mean = float(times.mean())
+        y_mean = float(ys.mean())
+        num = float(((times - t_mean) * (ys - y_mean)).sum())
+        den = float(((times - t_mean) ** 2).sum())
+        egim_sn = num / den if den > 0 else 0.0  # kisi/saniye
 
-        kisi_ilk = float(ilk["Anlik_Kisi"])
-        kisi_son = float(sonit["Anlik_Kisi"])
-        egim = (kisi_son - kisi_ilk) / fark_sn
-        return kisi_son, "basarili", egim, kisi_son
+        # Eğim: kisi/dakika, makr araliga kirp (+/-0.2 kisi/dk)
+        egim_dk = egim_sn * 60.0
+        egim_dk = max(-0.2, min(0.2, egim_dk))
+
+        kisi_son = float(ys.iloc[-1])
+
+        def tahmin_dk(dakika, dampen=1.0):
+            tahmin = kisi_son + egim_dk * dakika * sonumleme * dampen
+            return sinirli_tahmin(tahmin, kapasite, mevcut_kisi=kisi_son)
+
+        return tahmin_dk(15), "basarili", egim_dk, kisi_son
     except Exception as exc:
         return None, f"tahmin hesaplama hatasi: {exc}", None, 0.0
 
 
 # --- Simulasyon ------------------------------------------------------------
 def simulasyon_verisi(senaryo, sayi=60, aralik_s=5):
-    """Demo icin sahte zaman serisi uretir."""
+    """Demo icin sahte zaman serisi uretir (gercek olmaz).
+
+    Surekli tam sayi degerler uretilir; son 6 olculumde yon açıkça görünür.
+    Sakin: 9-11 bandinda hafif dalgalanma. Yogunlasiyor: 10'dan kademeli artis.
+    Yogunluk azaliyor: 18'dan ~10'a dogru kademeli dusus, sifira yaklasmaz.
+    """
     import random
 
     random.seed(42)
     zamanlar = pd.date_range("2026-12-15 08:00:00", periods=sayi, freq=f"{aralik_s}s")
+
     if senaryo == "Sakin":
-        ham = [10] * sayi
+        # 9-11 bandinda, cok fazla 10, yatay yön. Son 6 nokta sabit 10,
+        # bu sayi tahmin ve yorum metni entre sakin kalir.
+        ham = []
+        for i in range(sayi):
+            if i >= sayi - 6:
+                ham.append(10)
+            else:
+                ham.append(max(9, min(11, 10 + random.choice([-1, 0, 0, 0, 0, 0, 1]))))
     elif senaryo == "Yoğunlaşıyor":
-        ham = [10 + int(i / sayi * 12) for i in range(sayi)]
-    else:  # Yogunluk azaliyor
-        ham = [22 - int(i / sayi * 12) for i in range(sayi)]
+        # 10'dan baslayarak ~20'ye dogru kademeli, belirgin artis
+        ham = [max(9, min(20, round(10 + (i / sayi) * 10 + random.uniform(-0.6, 0.6)))) for i in range(sayi)]
+    else:  # Yoğunluk azaliyor - kademeli dusus, asgari 10, sifira yaklasmaz
+        ham = [max(10, min(18, round(18 - (i / sayi) * 8 + random.uniform(-0.6, 0.6)))) for i in range(sayi)]
 
     rows = [
         (t.strftime("%Y-%m-%d %H:%M:%S"), k, 0, 0, k / 25.0)
@@ -163,169 +210,67 @@ def simulasyon_verisi(senaryo, sayi=60, aralik_s=5):
     return df
 
 
-# --- Arayuz Stilleri ------------------------------------------------------
+# --- Arayuz ----------------------------------------------------------------
 def _ana_tema_css():
     st.markdown(
         """
         <style>
-        .stApp {
-            background: linear-gradient(180deg, #E3F2FD 0%, #F4F9FF 48%, #FFFFFF 100%);
-            color: #0F172A;
-            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+        .ust-band {
+            background:#e3f2fd;
+            border:1px solid #90caf9;
+            border-radius:14px;
+            padding:16px 20px;
+            margin-bottom:16px;
         }
-        .ust-cubuk {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            background: #FFFFFF;
-            border: 1px solid #BFDBFE;
-            border-radius: 18px;
-            padding: 14px 20px;
-            margin-bottom: 18px;
-            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
-            flex-wrap: wrap;
-            gap: 10px;
+        .ust-band h1 {
+            margin:0; color:#0d47a1; font-size:26px;
         }
-        .alan-baslik {
-            font-size: 1.45rem;
-            font-weight: 800;
-            color: #0F172A;
-            margin: 0;
+        .ust-band p {
+            margin:4px 0 0 0; color:#1565c0; font-size:14px;
         }
-        .tarih-alt {
-            font-size: 0.95rem;
-            color: #334155;
-            margin: 2px 0 0 0;
+        .buyuk-kart {
+            background:#f5f9ff;
+            border:2px solid #1e88e5;
+            border-radius:18px;
+            padding:26px 20px;
+            text-align:center;
+            margin-bottom:18px;
         }
-        .mod-etiket {
-            background: #EFF6FF;
-            color: #1D4ED8;
-            border: 1px solid #93C5FD;
-            padding: 6px 14px;
-            border-radius: 999px;
-            font-size: 0.9rem;
-            font-weight: 700;
+        .buyuk-kart .baslik {
+            color:#1e88e5; font-size:16px; font-weight:bold; letter-spacing:1px;
         }
-        .ana-kart {
-            background: #FFFFFF;
-            border: 1.5px solid #BFDBFE;
-            border-radius: 24px;
-            padding: 26px 24px;
-            margin-bottom: 20px;
-            box-shadow: 0 10px 24px rgba(15, 23, 42, 0.06);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            flex-wrap: wrap;
-            gap: 20px;
+        .buyuk-kart .deger {
+            color:#0d47a1; font-size:56px; font-weight:bold; line-height:1;
         }
-        .ana-kicker {
-            font-size: 0.92rem;
-            font-weight: 800;
-            letter-spacing: 0.05em;
-            text-transform: uppercase;
-            color: #2563EB;
-            margin-bottom: 4px;
-        }
-        .ana-sayi {
-            font-size: 3.5rem;
-            font-weight: 900;
-            color: #0F172A;
-            line-height: 1.05;
-            margin: 0;
-        }
-        .ana-alt {
-            font-size: 1.02rem;
-            color: #334155;
-            margin-top: 8px;
-            font-weight: 600;
-        }
-        .durum-kutu {
-            text-align: center;
-            max-width: 240px;
+        .buyuk-kart .doluluk {
+            color:#1565c0; font-size:18px; margin-top:6px;
         }
         .rozet {
-            display: inline-block;
-            padding: 9px 20px;
-            border-radius: 999px;
-            font-size: 1.1rem;
-            font-weight: 800;
-            margin-bottom: 8px;
-        }
-        .rozet-rahat {
-            background: #DCFCE7;
-            color: #166534;
-            border: 2px solid #86EFAC;
-        }
-        .rozet-hareketli {
-            background: #FEF3C7;
-            color: #92400E;
-            border: 2px solid #FCD34D;
-        }
-        .rozet-kalabalik {
-            background: #FEE2E2;
-            color: #991B1B;
-            border: 2px solid #FCA5A5;
-        }
-        .durum-aciklama {
-            font-size: 0.98rem;
-            color: #1E293B;
-            line-height: 1.4;
-            margin: 0;
-            font-weight: 500;
-        }
-        .bolum-baslik {
-            font-size: 1.05rem;
-            font-weight: 800;
-            color: #0F172A;
-            letter-spacing: 0.03em;
-            text-transform: uppercase;
-            margin: 14px 0 10px 2px;
+            display:inline-block; padding:6px 16px; border-radius:20px;
+            color:#fff; font-weight:bold; font-size:15px; margin-top:10px;
         }
         .tahmin-kart {
-            background: #FFFFFF;
-            border: 1px solid #CBD5E1;
-            border-radius: 18px;
-            padding: 16px 12px;
-            text-align: center;
-            box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
+            background:#ffffff;
+            border:1px solid #cfd8dc;
+            border-radius:14px;
+            padding:16px 10px;
+            text-align:center;
+            height:100%;
         }
-        .tahmin-zaman {
-            font-size: 1rem;
-            font-weight: 800;
-            color: #0F172A;
-            margin-bottom: 6px;
+        .tahmin-kart .etiket {
+            color:#546e7a; font-size:13px; font-weight:bold;
         }
-        .tahmin-ikon {
-            font-size: 1.6rem;
-            margin: 4px 0;
+        .tahmin-kart .deger {
+            color:#0d47a1; font-size:30px; font-weight:bold;
         }
-        .tahmin-kisi {
-            font-size: 1.3rem;
-            font-weight: 900;
-            color: #0F172A;
+        .tahmin-kart .doluluk {
+            color:#1565c0; font-size:13px; margin-top:4px;
         }
-        .tahmin-detay {
-            font-size: 0.9rem;
-            color: #475569;
-            font-weight: 600;
-            margin-top: 3px;
+        .grafik-baslik {
+            color:#0d47a1; font-size:16px; font-weight:bold;
+            margin-top:10px; margin-bottom:6px;
         }
-        .yorum-kutu {
-            background: #EFF6FF;
-            border-left: 4px solid #2563EB;
-            border-radius: 10px;
-            padding: 12px 16px;
-            margin-top: 12px;
-            font-size: 1rem;
-            color: #0F172A;
-            font-weight: 600;
-        }
-        @media (max-width: 640px) {
-            .ana-sayi { font-size: 2.7rem; }
-            .ana-kart { justify-content: center; text-align: center; }
-            .durum-kutu { max-width: 100%; }
-        }
+        .ayrac { border:0; height:1px; background:#cfd8dc; margin:16px 0; }
         </style>
         """,
         unsafe_allow_html=True,
@@ -334,65 +279,72 @@ def _ana_tema_css():
 
 def _tarih_yazi():
     simdi = datetime.now()
-    gun = GUNLER[simdi.weekday()]
     ay = AYLAR[simdi.month]
-    return simdi.strftime(TARIH_FORMAT.format(gun=gun, ay=ay))
+    return simdi.strftime(TARIH_FORMAT.format(ay=ay))
+
+
+def _rozet_html(etiket, renk):
+    return (
+        f"<span class='rozet' style='background:{renk};'>{etiket}</span>"
+    )
 
 
 def main():
-    st.set_page_config(
-        page_title="Anlık Alan Yoğunluğu",
-        page_icon="🌤️",
-        layout="centered",
-    )
+    st.set_page_config(page_title="Insan Sayaci Yonetici Paneli", layout="wide")
     _ana_tema_css()
+    st.title("Insan Sayaci - Yonetici Paneli")
 
-    # Kenar cubugu: sade yenileme
+    # Veritabani tablosunu baslangicta garanti altina al
+    try:
+        db.init_db(path=DB_PATH)
+    except Exception as exc:
+        st.error(f"Veritabani baslatma hatasi: {exc}")
+
+    # Kenar çubuğu: sadece yenileme
     with st.sidebar:
-        st.header("Hızlı Kontrol")
-        if st.button("Veriyi Yenile", use_container_width=True):
+        st.header("Ayarlar")
+        if st.button("Yenile"):
             st.cache_data.clear()
-            st.rerun()
-        st.caption("Kamera görüntüsü kaydedilmez; yalnızca sayısal sayım verisi gösterilir.")
+        st.caption("Veri yogunluk.db'den okunur.")
 
-    # Teknik ayarlar ve tablo en alttaki acilir alanda
+    # Teknik ayarlar en altaki expander'da
     with st.expander("Ayrıntılı Veri ve Ayarlar", expanded=False):
-        col_a, col_b = st.columns(2)
-        with col_a:
+        colA, colB = st.columns(2)
+        with colA:
             alan = st.selectbox("Alan", ["Ana Salon", "Oda A", "Oda B", "Oda C"])
-            m2 = st.number_input("Alan Büyüklüğü (m²)", min_value=1, value=25, step=1)
-            kapasite_girdi = st.number_input(
+            m2 = st.number_input("Alan (m²)", min_value=1.0, value=25.0, step=1.0)
+            kapasite = st.number_input(
                 "Kapasite (kişi, 0 = sınır yok)", min_value=0, value=0, step=1
             )
-            kapasite = int(kapasite_girdi) if kapasite_girdi > 0 else None
-        with col_b:
-            mod = st.radio("Veri Kaynağı", ["Gerçek Ölçüm", "Demo / Simülasyon"])
+            kapasite = int(kapasite) if kapasite and kapasite > 0 else None
+        with colB:
+            st.subheader("Görünüm")
+            mod = st.radio("Veri modu", ["Gerçek Ölçüm", "Demo / Simülasyon"])
             senaryo = "Sakin"
-            if mod == "Demo / Simülasyon":
+            if mod.startswith("Demo"):
                 senaryo = st.selectbox(
-                    "Demo Senaryosu", ["Sakin", "Yoğunlaşıyor", "Yoğunluk azalıyor"]
+                    "Senaryo", ["Sakin", "Yoğunlaşıyor", "Yoğunluk azalıyor"]
                 )
-
         st.caption(
-            "Alan (m²) ve kapasite değerleri ayar amaçlıdır. "
-            "Demo modu örnek veri üretir, gerçek ölçüm değildir."
+            "m² kamerayla ölçülmez; buradaki değer ayar olarak geçerlidir. "
+            "Demo verisi gerçek ölçüm değildir."
         )
         st.divider()
-        st.subheader("Son Kayıtlar (Ham Veri)")
+        st.subheader("Ham Veri Tablosu")
         df_raw = load_data(limit=200)
         if df_raw.empty:
-            st.info("Veritabanında henüz kayıt bulunmuyor.")
+            st.info("Henüz kayıt yok.")
         else:
             st.dataframe(
                 df_raw.sort_values("id", ascending=False).head(50),
                 use_container_width=True,
-                hide_index=True,
             )
 
-    demo = mod == "Demo / Simülasyon"
+    # Veri seçimi
+    demo = mod.startswith("Demo")
     if demo:
         df = simulasyon_verisi(senaryo)
-        st.info("Demo / Simülasyon modu açık: Gösterilen veriler test amaçlıdır.")
+        st.info("Demo / Simülasyon: Bu ekranda gösterilen veriler örnektir, gerçek ölçüm değildir.")
     else:
         df = load_data()
         if df.empty:
@@ -400,120 +352,112 @@ def main():
             return
 
     df = df.sort_values("id")
+    st.caption(f"Alan: {alan}  |  Durum: {'Demo / Simülasyon' if demo else 'Gerçek Ölçüm'}")
+
     latest = df.iloc[-1]
     anlik = int(latest["Anlik_Kisi"])
+    doluluk, etiket, renk, yogunluk = doluluk_ve_etiket(anlik, m2, kapasite)
 
-    doluluk, etiket, rozet_sinif, ikon, aciklama, yogunluk = doluluk_ve_etiket(
-        anlik, m2, kapasite
-    )
-    mod_metni = f"Demo: {senaryo}" if demo else "Canlı Veri"
-
-    # 1. Ust Baslik Bandi
+    # Üst band: alan adı ve tarih
     st.markdown(
-        f"""
-        <div class="ust-cubuk">
-            <div>
-                <p class="alan-baslik">📍 {alan}</p>
-                <p class="tarih-alt">{_tarih_yazi()}</p>
-            </div>
-            <div class="mod-etiket">{mod_metni}</div>
-        </div>
-        """,
+        f"<div class='ust-band'>"
+        f"<h1>{alan}</h1>"
+        f"<p>{_tarih_yazi()}</p>"
+        f"</div>",
         unsafe_allow_html=True,
     )
 
-    # 2. Ana Anlik Yogunluk Karti
+    # 1. Büyük "Anlık Yoğunluk" kartı
+    st.markdown("<div class='buyuk-kart'>", unsafe_allow_html=True)
+    st.markdown(f"<div class='baslik'>Anlık Yoğunluk</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='deger'>{anlik} kişi</div>", unsafe_allow_html=True)
     st.markdown(
-        f"""
-        <div class="ana-kart">
-            <div>
-                <div class="ana-kicker">Anlık Yoğunluk</div>
-                <p class="ana-sayi">{anlik} Kişi</p>
-                <div class="ana-alt">Yaklaşık %{doluluk:.0f} doluluk · {yogunluk:.2f} kişi/m²</div>
-            </div>
-            <div class="durum-kutu">
-                <div class="rozet {rozet_sinif}">{ikon} {etiket}</div>
-                <p class="durum-aciklama">{aciklama}</p>
-            </div>
-        </div>
-        """,
+        f"<div class='doluluk'>Doluluk: {doluluk:.1f}%  ·  Yoğunluk: {yogunluk:.2f} kişi/m²</div>",
         unsafe_allow_html=True,
     )
+    st.markdown(_rozet_html(etiket, renk), unsafe_allow_html=True)
+    st.markdown("</div>", unsafe_allow_html=True)
 
-    # 3. Kisa Vadeli Gidisat Kartlari
-    st.markdown('<div class="bolum-baslik">Kısa Vadeli Gidişat</div>', unsafe_allow_html=True)
-    _, durum, egim, son_kisi = tahmin_hesapla(df, kapasite)
+    # Ayrac
+    st.markdown("<hr class='ayrac'>", unsafe_allow_html=True)
 
-    if len(df) < MIN_OLCUM or durum != "basarili" or egim is None:
-        st.caption("Tahmin için henüz yeterli ölçüm kaydı oluşmadı.")
+    # 2. Tahmin kartları (yan yana 4)
+    st.markdown("<div class='grafik-baslik'>Kısa Vadeli Tahmin</div>", unsafe_allow_html=True)
+    if len(df) < MIN_OZETMIK:
+        st.warning("Tahmin için en az 3 ölçüm gerekiyor (yetersiz veri).")
         cols = st.columns(4)
-        for col, lbl in zip(cols, ["Şimdi", "+15 Dk", "+30 Dk", "+1 Saat"]):
-            with col:
-                st.markdown(
-                    f"""
-                    <div class="tahmin-kart">
-                        <div class="tahmin-zaman">{lbl}</div>
-                        <div class="tahmin-ikon">⏳</div>
-                        <div class="tahmin-kisi">–</div>
-                        <div class="tahmin-detay">Veri bekleniyor</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
+        for kolon, lbl in zip(cols, ["Şimdi", "+15 Dk", "+30 Dk", "+1 Saat"]):
+            with kolon:
+                st.markdown("<div class='tahmin-kart'>", unsafe_allow_html=True)
+                st.markdown(f"<div class='etiket'>{lbl}</div>", unsafe_allow_html=True)
+                st.markdown("<div class='deger'>–</div>", unsafe_allow_html=True)
+                st.markdown("<div class='doluluk'>yetersiz veri</div>", unsafe_allow_html=True)
+                st.markdown("</div>", unsafe_allow_html=True)
     else:
-        slots = [("Şimdi", 0), ("+15 Dk", 15), ("+30 Dk", 30), ("+1 Saat", 60)]
-        cols = st.columns(4)
-        for col, (lbl, dakika) in zip(cols, slots):
-            t_kisi = int(
-                round(sinirli_tahmin(son_kisi + egim * dakika * 60 * TAHMIN_SONUM, kapasite))
-            )
-            t_doluluk, t_etiket, _, t_ikon, _, _ = doluluk_ve_etiket(t_kisi, m2, kapasite)
-            with col:
-                st.markdown(
-                    f"""
-                    <div class="tahmin-kart">
-                        <div class="tahmin-zaman">{lbl}</div>
-                        <div class="tahmin-ikon">{t_ikon}</div>
-                        <div class="tahmin-kisi">~{t_kisi} kişi</div>
-                        <div class="tahmin-detay">{t_etiket.title()} · %{t_doluluk:.0f}</div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-        if egim > 0.001:
-            yorum = "Kısa vadede içerideki kişi sayısının artması bekleniyor."
-        elif egim < -0.001:
-            yorum = "Kısa vadede ortamın biraz daha sakinleşmesi bekleniyor."
+        _, durum, eğim, son_kisi = tahmin_hesapla(df, kapasite)
+        if durum != "basarili" or eğim is None:
+            st.warning(f"Tahmin üretilemedi: {durum}")
         else:
-            yorum = "Kısa vadede yoğunluğun benzer seviyede kalması bekleniyor."
+            # Uzak vadeye dogru kademeli sönüm faktörleri (15 dk = tam etki)
+            dampen_icin = {0: 1.0, 15: 1.0, 30: 0.70, 60: 0.50}
 
-        st.markdown(f'<div class="yorum-kutu">💡 {yorum}</div>', unsafe_allow_html=True)
+            def tahmin_dk(dakika):
+                dampen = dampen_icin.get(dakika, 0.50)
+                tahmin = son_kisi + eğim * dakika * TAHMIN_ZARFI * dampen
+                return sinirli_tahmin(tahmin, kapasite, mevcut_kisi=son_kisi)
 
-    # 4. Gunun Hareketi Grafigi
-    st.markdown('<div class="bolum-baslik">Günün Hareketi</div>', unsafe_allow_html=True)
-    graf = df.tail(300).copy()
+            slots = [("Şimdi", 0), ("+15 Dk", 15), ("+30 Dk", 30), ("+1 Saat", 60)]
+            kolonlar = st.columns(4)
+            for (lbl, dakika), kolon in zip(slots, kolonlar):
+                with kolon:
+                    t_kisi = tahmin_dk(dakika)
+                    t_doluluk, _, t_renk, t_yogunluk = doluluk_ve_etiket(
+                        t_kisi, m2, kapasite
+                    )
+                    st.markdown("<div class='tahmin-kart'>", unsafe_allow_html=True)
+                    st.markdown(f"<div class='etiket'>{lbl}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div class='deger'>{int(round(t_kisi))} kişi</div>", unsafe_allow_html=True)
+                    st.markdown(
+                        f"<div class='doluluk'>Doluluk: {t_doluluk:.1f}%</div>",
+                        unsafe_allow_html=True,
+                    )
+                    st.markdown(_rozet_html(durum_etiketi(t_yogunluk)[0], t_renk), unsafe_allow_html=True)
+                    st.markdown("</div>", unsafe_allow_html=True)
+
+            if eğim > 0.001:
+                yorum = "Önümüzdeki 30 dakikada yoğunluğun artması bekleniyor."
+            elif eğim < -0.001:
+                yorum = "Önümüzdeki 30 dakikada yoğunluğun azalması bekleniyor."
+            else:
+                yorum = "Yoğunluk neredeyse sabit görünüyor."
+            st.markdown(f"**Yorum:** {yorum}")
+
+    # Ayrac
+    st.markdown("<hr class='ayrac'>", unsafe_allow_html=True)
+
+    # 3. "Günün Hareketi" alan grafiği
+    st.markdown("<div class='grafik-baslik'>Günün Hareketi</div>", unsafe_allow_html=True)
+    graf = df.sort_values("id").tail(300).copy()
     graf["Zaman"] = pd.to_datetime(graf["Zaman"], errors="coerce")
     graf = graf.dropna(subset=["Zaman"])
-
     if graf.empty:
-        st.info("Grafik için geçerli zaman verisi bulunamadı.")
+        st.info("Grafik için geçerli zaman verisi yok.")
     else:
         fig = px.area(
             graf,
             x="Zaman",
             y="Anlik_Kisi",
-            labels={"Anlik_Kisi": "Kişi Sayısı", "Zaman": "Saat"},
-            color_discrete_sequence=["#2563EB"],
+            title=None,
+            labels={"Anlik_Kisi": "Kişi", "Zaman": "Zaman"},
+            color_discrete_sequence=["#1e88e5"],
         )
         fig.update_layout(
             hovermode="x unified",
-            margin=dict(l=8, r=8, t=10, b=8),
-            plot_bgcolor="rgba(255,255,255,0.6)",
+            margin=dict(l=10, r=10, t=10, b=10),
+            plot_bgcolor="rgba(0,0,0,0)",
             paper_bgcolor="rgba(0,0,0,0)",
-            font=dict(color="#0F172A", size=13),
         )
-        fig.update_yaxes(gridcolor="#CBD5E1")
+        fig.update_yaxes(gridcolor="#e0e0e0")
         fig.update_xaxes(showgrid=False)
         st.plotly_chart(fig, use_container_width=True)
 
